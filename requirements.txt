@@ -1,0 +1,17 @@
+# Self-Driving Vision System — Python Dependencies
+# Install with: pip install -r requirements.txt
+# Python 3.9 - 3.12 (tested on 3.11 / Windows, CPU only)
+
+# Core vision & ML
+opencv-python>=4.8.0
+numpy>=1.24.0
+ultralytics>=8.0.0       # YOLOv8 — weights are bundled (yolov8n.pt), no download needed
+torch>=2.0.0             # pulled in by ultralytics; CPU build is fine
+torchvision>=0.15.0
+
+# 音轨保留（python main.py --audio / python mux_audio.py）
+# 自带 ffmpeg 二进制，免装系统级 ffmpeg。不需要保留音频可以不装，两个脚本都会优雅降级。
+imageio-ffmpeg>=0.4.9
+
+# Optional: GPU acceleration (uncomment if you have CUDA)
+# --extra-index-url https://download.pytorch.org/whl/cu118

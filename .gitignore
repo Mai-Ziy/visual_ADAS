@@ -1,0 +1,32 @@
+# ---- Python ----
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# ---- 运行产物：视频与事件日志 ----
+# 渲染输出体积很大（单文件 500MB+），GitHub 单文件上限 100MB，绝不要进仓库。
+# 上游自带的 dashcam*.mp4 示例视频已经被跟踪，这里不覆盖它们。
+*.mp4
+*.avi
+*.mov
+*.mkv
+session_events*.csv
+*.part.mp4
+
+# ---- 调试中间产物 ----
+dbg/
+*.log
+
+# ---- 编辑器 / 系统 ----
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# ---- 本地下载缓存 ----
+bili_*.mp4
+bili_*.m4a
+*.f*.mp4
