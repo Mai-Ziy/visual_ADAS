@@ -21,7 +21,7 @@ try:
 except ImportError:
     YOLO_AVAILABLE = False
     print("[WARN] ultralytics not installed. Run: pip install ultralytics")
-    print("[WARN] Continuing with lane detection only.\n")
+    print("[WARN] RKNN (.rknn) NPU mode does not need ultralytics; continuing.\n")
 
 
 # ---------------------------------------------------------------------------
@@ -297,26 +297,34 @@ class LaneDetector:
         self.last_vanish_y = None
 
     def process(self, frame: np.ndarray):
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        # Run Canny + Hough on half resolution (~11ms instead of ~80-380ms on RK3566 CPU).
+        # Line coordinates are mapped back to the original frame scale before classification,
+        # so lane_metrics / FCW consume full-frame coordinates as usual.
+        s = 0.5
+        sw, sh = max(2, int(round(self.w * s))), max(2, int(round(self.h * s)))
+        small = cv2.resize(frame, (sw, sh), interpolation=cv2.INTER_AREA)
+        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
         blurred = cv2.GaussianBlur(gray, (5, 5), 0)
         edges = self._adaptive_canny(blurred)
         masked = self._roi(edges)
 
-        # minLineLength 随分辨率走：640 宽给 32px，1920 宽给 96px。
-        # 固定 50px 在 640×360 上等于要求线段覆盖画面 14% 高度，远处车道线必然被丢掉。
-        min_len = max(28, int(self.w * 0.05))
+        min_len = max(14, int(sw * 0.05))
         lines = cv2.HoughLinesP(
             masked,
             rho=1,
-            theta=np.pi / 180,
-            threshold=30,
+            theta=np.pi / 90,
+            threshold=15,
             minLineLength=min_len,
             maxLineGap=int(min_len * 2)
         )
+        if lines is not None:
+            lines = (np.asarray(lines).reshape(-1, 4).astype(np.float32) / s).reshape(-1, 1, 4)
 
         data = self._classify_lines(lines)
         data = self._recover_missing_lane(data)
         edge_bgr = cv2.cvtColor(masked, cv2.COLOR_GRAY2BGR)
+        if edge_bgr.shape[0] != self.h or edge_bgr.shape[1] != self.w:
+            edge_bgr = cv2.resize(edge_bgr, (self.w, self.h), interpolation=cv2.INTER_NEAREST)
 
         return data, edge_bgr
 
@@ -528,12 +536,39 @@ CLASS_HEIGHT_M = {
 
 class VehicleDetector:
     def __init__(self, model_name: str = "yolov8n.pt", conf_threshold: float = 0.40,
-                 yolo_size: int = 640, focal_px: float = 700.0):
-        if not YOLO_AVAILABLE:
-            raise RuntimeError("ultralytics not installed")
+                 yolo_size: int = 640, focal_px: float = 700.0, backend: str = "auto"):
+        from rknn_detector import default_rknn_model_path
+        default_rknn = default_rknn_model_path()
 
-        print(f"[INFO] Loading YOLO model: {model_name} ...")
-        self.model = YOLO(model_name)
+        # Resolve which inference backend to use.
+        use_rknn = False
+        rknn_path = model_name if model_name.endswith(".rknn") else default_rknn
+        if model_name.endswith(".rknn") or backend == "rknn":
+            use_rknn = True
+        elif backend == "auto" and os.path.isfile(default_rknn):
+            import importlib.util
+            use_rknn = importlib.util.find_spec("rknnlite") is not None
+
+        if use_rknn:
+            try:
+                from rknn_detector import RKNPYOLO
+                print(f"[INFO] Loading RKNN NPU model: {rknn_path} ...")
+                self.model = RKNPYOLO(rknn_path, conf_threshold)
+                self.backend = "rknn"
+            except Exception as e:
+                if backend == "rknn" or model_name.endswith(".rknn"):
+                    raise
+                print(f"[WARN] RKNN backend unavailable ({e}); falling back to Ultralytics.")
+                use_rknn = False
+
+        if not use_rknn:
+            if not YOLO_AVAILABLE:
+                raise RuntimeError("ultralytics not installed (or pass --backend rknn with a .rknn model)")
+            print(f"[INFO] Loading YOLO model: {model_name} ...")
+            self.model = YOLO(model_name)
+            self.backend = "ultralytics"
+
+        print(f"[INFO] Detector backend: {self.backend}")
         self.conf = conf_threshold
         self.yolo_size = yolo_size
         # 单目测距只剩焦距这一个自由参数：dist = H*f/h。
@@ -900,7 +935,11 @@ def assess_threat(dets: list, lane: LaneData, traffic_light: str = "UNKNOWN") ->
 def parse_args():
     ap = argparse.ArgumentParser(description="Self-Driving Vision System")
     ap.add_argument("--source", default="0", help="Camera index or path to video file")
-    ap.add_argument("--model", default="yolov8n.pt", help="YOLOv8 model weights")
+    ap.add_argument("--model", default="yolov8n.pt", help="YOLOv8 weights (.pt) or RKNN model path (.rknn)")
+    ap.add_argument("--backend", choices=["auto", "rknn", "yolo"], default="auto",
+                    help="Object detector backend: auto (prefer RKNN NPU when converted model exists), "
+                         "rknn (force NPU), yolo (force Ultralytics CPU/PyTorch)")
+    ap.add_argument("--loop", action="store_true", help="Loop video file endlessly instead of exiting on EOF")
     ap.add_argument("--conf", type=float, default=0.30, help="YOLO confidence threshold")
     ap.add_argument("--no-yolo", action="store_true", help="Disable YOLO")
     ap.add_argument("--width", type=int, default=1280)
@@ -908,6 +947,9 @@ def parse_args():
     ap.add_argument("--save", default=None, help="Save output video path")
     ap.add_argument("--no-log", action="store_true", help="Disable CSV event logging")
     ap.add_argument("--yolo-interval", type=int, default=3, help="Run YOLO every N frames")
+    ap.add_argument("--ego-flow", action=argparse.BooleanOptionalAction, default=False,
+                    help="Enable optical-flow ego speed estimation (default OFF, saves ~19ms/frame; "
+                         "does not affect closing_kmh or FCW). Use --ego-flow / --no-ego-flow.")
     ap.add_argument("--yolo-size", type=int, default=640, help="YOLO inference image size")
     ap.add_argument("--hide-edge", action="store_true", help="Disable edge preview for more FPS")
     ap.add_argument("--no-display", action="store_true", help="Headless: no imshow window, use with --save")
@@ -940,7 +982,14 @@ def run():
     args = parse_args()
 
     src = int(args.source) if args.source.isdigit() else args.source
-    cap = cv2.VideoCapture(src)
+    is_camera = isinstance(src, int) or (isinstance(src, str) and src.startswith("/dev/video"))
+    # Force V4L2 for cameras: CAP_ANY may select the OBSensor backend on RK3566 builds
+    # and fail to deliver frames.
+    cap = cv2.VideoCapture(src, cv2.CAP_V4L2) if is_camera else cv2.VideoCapture(src)
+    if is_camera:
+        # Force MJPG so USB webcams can sustain 720p@30fps instead of falling back
+        # to uncompressed YUYV (~10fps at 1280x720).
+        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
 
     if not cap.isOpened():
         print(f"[ERROR] Cannot open source: {args.source}")
@@ -993,15 +1042,17 @@ def run():
     else:
         print("[INFO] Side-cross warning: OFF")
 
-    speed_estimator = EgoSpeedEstimator()
+    speed_estimator = EgoSpeedEstimator() if args.ego_flow else None
+    print(f"[INFO] Optical-flow ego speed: {'ON' if speed_estimator is not None else 'OFF (closing_kmh unaffected)'}")
     tl_classifier = TrafficLightClassifier()
     event_logger = None if args.no_log else EventLogger()
 
     vehicle_detector = None
-    use_yolo = not args.no_yolo and YOLO_AVAILABLE
+    want_rknn = args.backend in ("auto", "rknn") or args.model.endswith(".rknn")
+    use_yolo = not args.no_yolo and (YOLO_AVAILABLE or want_rknn)
     if use_yolo:
         try:
-            vehicle_detector = VehicleDetector(args.model, args.conf, args.yolo_size, args.focal)
+            vehicle_detector = VehicleDetector(args.model, args.conf, args.yolo_size, args.focal, args.backend)
         except Exception as e:
             print(f"[WARN] YOLO init failed: {e}")
             use_yolo = False
@@ -1025,7 +1076,46 @@ def run():
     while True:
         if not paused:
             ret, frame = cap.read()
-            if not ret:
+            if (not ret or frame is None) and is_camera:
+                # USB cameras may briefly re-enumerate on UVC probe/format negotiation.
+                # Keep the window alive (Q/Esc still works) and try reopening the device.
+                print("[WARN] Camera frame lost, reconnecting...", flush=True)
+                try:
+                    cap.release()
+                except Exception:
+                    pass
+                reconnect_until = time.time() + 30.0
+                cancelled = False
+                while time.time() < reconnect_until:
+                    k = (cv2.waitKey(30) & 0xFF) if not args.no_display else 0xFF
+                    if k == ord('q') or k == 27:
+                        cancelled = True
+                        break
+                    time.sleep(0.2)
+                    cand = cv2.VideoCapture(src, cv2.CAP_V4L2)
+                    if cand.isOpened():
+                        cand.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+                        cand.set(cv2.CAP_PROP_FRAME_WIDTH, args.width)
+                        cand.set(cv2.CAP_PROP_FRAME_HEIGHT, args.height)
+                        cand.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+                        ok_c, frame_c = cand.read()
+                        if ok_c and frame_c is not None:
+                            cap = cand
+                            frame = frame_c
+                            ret = True
+                            prev_time = time.time()
+                            print("[INFO] Camera reconnected.", flush=True)
+                            break
+                    cand.release()
+                if cancelled:
+                    break
+                if not ret or frame is None:
+                    print("[INFO] Camera reconnect timed out.")
+                    break
+            if not ret or frame is None:
+                if args.loop and isinstance(src, str):
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                    continue
                 print("[INFO] Stream ended.")
                 break
             if abs(scale - 1.0) > 1e-6:
@@ -1036,7 +1126,7 @@ def run():
             processed += 1
 
         key = (cv2.waitKey(1) & 0xFF) if not args.no_display else 0xFF
-        if key == ord('q'):
+        if key == ord('q') or key == 27:  # q or Esc
             break
         if key == ord('p'):
             paused = not paused
@@ -1058,10 +1148,13 @@ def run():
         state.fps = sum(fps_deque) / len(fps_deque)
         state.frame_count += 1
         state.uptime_s = now - start_ts
-        state.video_ts = state.frame_count / src_fps
+        # Video files are processed frame-by-frame so frame_count/src_fps matches PTS;
+        # live cameras run slower than capture FPS, so use wall-clock time for FCW/TTC.
+        state.video_ts = state.uptime_s if is_camera else (state.frame_count / src_fps)
 
-        # Ego speed
-        state.ego_speed_kmh = speed_estimator.update(frame, dt)
+        # Ego speed (optional optical flow; closing_kmh comes from FCW track dh/dt)
+        if speed_estimator is not None:
+            state.ego_speed_kmh = speed_estimator.update(frame, dt)
 
         # Lane detection only once
         state.lane, edge_frame = lane_detector.process(frame)

@@ -140,3 +140,43 @@ python main.py --source dashcam2.mp4 --no-display
 较长的 `dashcam.mp4`、`dashcam1/3.mp4` 体积过大未纳入版本库，可自行从上游获取。
 新生成的渲染视频被 `.gitignore` 排除。
 
+
+---
+
+## 香橙派 RK3566 NPU 加速运行（已在本机配置完成）
+
+本机（`/proc/device-tree/model` 为 `Rockchip RK3566 OPi 3B`）已配置好 **RK3566 NPU INT8 推理**，并与 `adassys` 项目**共用同一个 Python 虚拟环境**：
+`/home/orangepi/Desktop/adassys/.venv`（内含 `rknn-toolkit-lite2`、`opencv-python`、`numpy` 等，无需 PyTorch）。
+
+### 一键运行
+```bash
+cd /home/orangepi/Desktop/visual_ADAS
+./run_npu.sh                          # 默认 NPU 推理 + 桌面窗口 + 循环播放 dashcam2.mp4
+```
+也可以双击桌面快捷方式 **`visual_ADAS_NPU`**（首次双击若提示未信任，右键选“允许启动”）。
+窗口按 **`q` 或 `Esc`** 退出，`P` 暂停，`S` 截图。
+
+常用命令：
+```bash
+./run_npu.sh --no-display --max-frames 200 --no-log --save out_npu.mp4   # 无窗口导出视频
+./run_npu.sh --yolo-interval 1                                           # 每帧都跑 NPU 检测
+./run_npu.sh --source dashcam4.mp4 --loop                                # 换另一个样例视频
+./run_npu.sh --backend yolo --model yolov8n.pt                           # CPU PyTorch 模式（需另装 torch/ultralytics）
+```
+
+### 实测性能（RK3566，NPU 600MHz，无 root 超频）
+| 模式 | 单帧/检测耗时 | 端到端 FPS |
+|---|---|---|
+| CPU ONNX 完整模型（仅推理） | ~1550 ms | ~0.65 FPS（仅检测） |
+| NPU INT8 全图直接转（未切检测头） | 精度错误不可用 | 不可用 |
+| **NPU INT8 头部切分 + NumPy DFL（本项目默认）** | **NPU ~77ms + 解码 ~7ms** | **整流水线 ~11–13 FPS（每 2 帧检测一次）** |
+
+### 关键适配说明
+- **运行库版本兼容**：系统 `/usr/lib/librknnrt.so` 为 `1.4.0`（驱动 `0.9.6`），无法加载新版 `model version 6` 的 `.rknn` 模型。已将官方 `librknnrt.so 2.5.0` 放在用户目录 `~/.local/lib/rknn/librknnrt.so`，代码通过临时 `ctypes.CDLL` 路径重定向加载（先 hook 再 import `rknnlite`，`init_runtime` 后恢复），**无需 root、不修改系统库**。
+- **RK3566 单核 NPU**：`init_runtime()` 不能传 `core_mask`（仅 RK3588/RK3576 支持）。
+- **检测头切分**：完整 YOLOv8 单输出 `(1, 84, 8400)` 在 NPU 上会触发寄存器位宽超限（8400 > 8191）导致输出错误。按 Ultralytics 官方做法在 `model.22` 的 6 个检测头卷积处切分，NPU 只跑卷积，DFL 解码在 CPU 上只对超过置信度阈值的少量候选锚点用 NumPy 计算（约 7ms）。
+- **重新转换模型**：如需从新的 `.pt` 重新生成模型，在装有 `rknn-toolkit2` 的环境里运行 `python convert_rknn.py`（构建产物在 `models/yolov8n_rk3566/`）。
+
+---
+
+详细命令行参数、功能开关与调用示例请参阅 [使用.md](./使用.md)。

@@ -30,3 +30,12 @@ Thumbs.db
 bili_*.mp4
 bili_*.m4a
 *.f*.mp4
+
+# RKNN conversion intermediates & local runtime
+# Prebuilt .rknn model (models/yolov8n_rk3566/*.rknn, ~4.4MB) IS tracked for out-of-box NPU use.
+*.onnx
+runtime/
+calib_images/
+calib_dataset.txt
+render_bili_3min/
+screenshot_*.png
